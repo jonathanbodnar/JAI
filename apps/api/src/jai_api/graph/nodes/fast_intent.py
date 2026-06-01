@@ -21,14 +21,72 @@ The router (`route_after_fast_intent`) reads `state['route']`:
 from __future__ import annotations
 
 import re
+import time
 
 import structlog
 from langchain_core.messages import AIMessage
 
 from ...skills.builtin import try_builtin
+from ...tools import supabase_inproc
 from ..state import JaiState
 
 log = structlog.get_logger()
+
+
+# Words that signal the user wants DATA back (counts, totals, lists,
+# reports) rather than just chatting about a project.
+_DATA_INTENT = re.compile(
+    r"\b("
+    r"stat|stats|how many|count|number of|total|sum|revenue|"
+    r"orders?|donations?|deposits?|sales?|transactions?|signups?|users?|"
+    r"customers?|rows?|records?|report|metrics?|kpi|breakdown|"
+    r"how much|grew|growth|compare|vs\.?|versus|month over month|"
+    r"last month|this month|today|yesterday|this week|last week"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Cache the user's connected data-source name tokens so we don't hit the
+# DB on every single turn. Short TTL — new sources show up within a few
+# minutes of being added in Settings.
+_DS_CACHE: dict[str, tuple[float, list[str]]] = {}
+_DS_TTL_S = 120.0
+
+
+async def _data_source_tokens(user_id: str) -> list[str]:
+    """Lowercased slug + label tokens for the user's active data sources."""
+    cached = _DS_CACHE.get(user_id)
+    if cached and time.time() - cached[0] < _DS_TTL_S:
+        return cached[1]
+    tokens: list[str] = []
+    try:
+        projects = await supabase_inproc.list_projects(user_id)
+        for p in projects or []:
+            for field in (p.get("slug"), p.get("label")):
+                if field:
+                    t = str(field).strip().lower()
+                    if len(t) >= 3:
+                        tokens.append(t)
+    except Exception as e:
+        log.warning("fast_intent.ds_tokens_failed", error=str(e)[:160])
+    tokens = sorted(set(tokens))
+    _DS_CACHE[user_id] = (time.time(), tokens)
+    return tokens
+
+
+async def _is_data_source_query(user_id: str, text: str) -> bool:
+    """True if the message names a connected DB and asks for data.
+
+    Two-factor so we don't hijack normal chat: it must (a) mention a
+    connected data-source name token, and (b) carry a data-intent word.
+    """
+    if not _DATA_INTENT.search(text):
+        return False
+    tokens = await _data_source_tokens(user_id)
+    if not tokens:
+        return False
+    low = text.lower()
+    return any(re.search(rf"\b{re.escape(tok)}\b", low) for tok in tokens)
 
 
 # Verbs/keywords that should ALWAYS pull memory + go through the
@@ -110,6 +168,18 @@ async def fast_intent(state: JaiState) -> dict:
             "final_text": hit.response,
             "messages": [AIMessage(content=hit.response)],
             "role_used": f"builtin:{hit.kind}",
+        }
+
+    # Data-source fast-lane — if the user names a connected database
+    # (e.g. "shoutout") and is asking for data/stats, force the in-process
+    # tool route. The orchestrator LLM was flip-flopping on this exact
+    # query (sometimes "tool", sometimes "respond" once memory filled up
+    # with prior attempts), so we make it deterministic here.
+    if await _is_data_source_query(user_id, text):
+        log.info("fast_intent.data_source_route", text=text[:60])
+        return {
+            "route": "tool",
+            "route_reason": "connected-DB data query — deterministic tool route",
         }
 
     # Casual fast-lane — direct to respond.

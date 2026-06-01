@@ -56,11 +56,14 @@ def _route_after_fast_intent(state: JaiState) -> str:
     """Route off the fast-intent node:
 
     - builtin handled it → straight to persist (skip retrieve, orchestrator, respond)
+    - connected-DB data query → straight to tool (skip retrieve + orchestrator)
     - casual short follow-up → straight to respond (skip retrieve + orchestrator)
     - otherwise → normal retrieve → orchestrator flow
     """
     if state.get("final_text") and state.get("role_used", "").startswith("builtin:"):
         return "persist"
+    if state.get("route") == "tool":
+        return "tool"
     if state.get("casual_fastlane"):
         return "respond"
     return "retrieve"
@@ -101,7 +104,7 @@ async def build_graph(settings: Settings) -> JaiGraph:
     g.add_conditional_edges(
         "fast_intent",
         _route_after_fast_intent,
-        {"persist": "persist", "respond": "respond", "retrieve": "retrieve"},
+        {"persist": "persist", "respond": "respond", "retrieve": "retrieve", "tool": "tool"},
     )
     g.add_edge("retrieve", "orchestrator")
     g.add_conditional_edges(
