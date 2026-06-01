@@ -92,12 +92,12 @@ async def list_projects(user_id: str) -> list[dict]:
     return res.data or []
 
 
-async def describe_schema(user_id: str, slug: str) -> dict:
-    """Return {table: [{name, type, required}, ...]} for the project's PostgREST schema.
+async def _fetch_full_schema(user_id: str, slug: str) -> dict:
+    """Fetch + parse the project's full PostgREST schema.
 
-    Uses Supabase's auto-generated OpenAPI spec at /rest/v1/. Cached
-    in-process for 10 min so repeated calls in the same turn don't
-    re-fetch a 200KB JSON blob.
+    Returns {"tables": {table: [{name, type}, ...]}} or {"error": ...}.
+    Cached 10 min. This is the heavy call (parses the OpenAPI spec);
+    list_tables / describe_schema read from this.
     """
     cache_key = (user_id, slug)
     cached = _SCHEMA_CACHE.get(cache_key)
@@ -140,12 +140,86 @@ async def describe_schema(user_id: str, slug: str) -> dict:
                 continue
             col_type = col_def.get("format") or col_def.get("type") or "unknown"
             cols.append({"name": col_name, "type": col_type})
-        if cols and table not in schema:
+        # Keep the table even if columns came back empty (still useful to
+        # know it EXISTS); just record an empty column list.
+        if table not in schema:
             schema[table] = cols
 
-    out = {"project": slug, "tables": schema}
+    out = {"tables": schema}
     _SCHEMA_CACHE[cache_key] = (time.time(), out)
     return out
+
+
+async def list_tables(user_id: str, slug: str) -> dict:
+    """Return JUST the table names for a project — compact and complete.
+
+    The full schema (every table × every column) is too big to hand a
+    model in one shot — it gets truncated and the model wrongly concludes
+    tables are "missing". So step 1 is always this: the small, complete
+    list of table names. Then describe_schema(slug, table) for the few
+    that matter.
+    """
+    full = await _fetch_full_schema(user_id, slug)
+    if "error" in full:
+        return full
+    names = sorted(full.get("tables", {}).keys())
+    return {"project": slug, "table_count": len(names), "tables": names}
+
+
+def _resolve_table(tables: dict[str, list], wanted: str) -> str | None:
+    """Best-effort match a requested table name to a real one.
+
+    Handles the agent guessing 'orders' when the real table is 'order',
+    or 'donations' vs 'donation_messages'. Exact → case-insensitive →
+    substring either direction.
+    """
+    if not wanted:
+        return None
+    if wanted in tables:
+        return wanted
+    low = wanted.lower()
+    by_lower = {t.lower(): t for t in tables}
+    if low in by_lower:
+        return by_lower[low]
+    # singular/plural + substring
+    candidates = [
+        t for t in tables
+        if low in t.lower() or t.lower() in low or low.rstrip("s") == t.lower().rstrip("s")
+    ]
+    return candidates[0] if candidates else None
+
+
+async def describe_schema(user_id: str, slug: str, table: str | None = None) -> dict:
+    """Describe columns for a project's tables.
+
+    - table=None  → returns the list of table NAMES only (use list_tables
+      semantics) plus a hint, because dumping all columns for all tables
+      overflows the model's view and looks "truncated".
+    - table="orders" → returns columns for that one table (with fuzzy
+      name resolution so a near-miss still works).
+    """
+    full = await _fetch_full_schema(user_id, slug)
+    if "error" in full:
+        return full
+    tables = full.get("tables", {})
+
+    if not table:
+        names = sorted(tables.keys())
+        return {
+            "project": slug,
+            "table_count": len(names),
+            "tables": names,
+            "hint": "Call db_describe_schema(slug, table='<name>') for one table's columns.",
+        }
+
+    resolved = _resolve_table(tables, table)
+    if not resolved:
+        return {
+            "project": slug,
+            "error": f"table '{table}' not found",
+            "available_tables": sorted(tables.keys()),
+        }
+    return {"project": slug, "table": resolved, "columns": tables.get(resolved, [])}
 
 
 def _build_url(

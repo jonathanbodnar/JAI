@@ -125,14 +125,28 @@ def builtin_tools_for(user_id: str) -> list:
         return await supabase_inproc.list_projects(user_id)
 
     @tool
-    async def db_describe_schema(project_slug: str) -> dict[str, Any]:
-        """Describe the table+column structure of a connected Supabase project.
+    async def db_list_tables(project_slug: str) -> dict[str, Any]:
+        """List ALL table names in a connected Supabase project (compact, complete).
 
-        Returns {project, tables: {table_name: [{name, type}, ...]}}.
-        Use this BEFORE writing queries against an unfamiliar project so
-        you pick real table and column names. Cached for 10 min in-process.
+        ALWAYS call this BEFORE querying an unfamiliar project. Returns
+        {project, table_count, tables: ["orders", "donations", ...]}.
+        Pick the relevant table names from this list, then call
+        db_describe_schema(slug, table) for their columns.
         """
-        return await supabase_inproc.describe_schema(user_id, project_slug)
+        return await supabase_inproc.list_tables(user_id, project_slug)
+
+    @tool
+    async def db_describe_schema(project_slug: str, table: str | None = None) -> dict[str, Any]:
+        """Describe a connected Supabase project's columns for a SPECIFIC table.
+
+        Pass `table` to get that table's columns:
+          {project, table, columns: [{name, type}, ...]}.
+        Fuzzy-matches near-miss names (e.g. 'orders' → 'order').
+        If `table` is omitted you get the table-name list back (same as
+        db_list_tables) — prefer db_list_tables first, then call this
+        per-table. Do NOT try to describe every table at once.
+        """
+        return await supabase_inproc.describe_schema(user_id, project_slug, table)
 
     @tool
     async def db_query_table(
@@ -186,6 +200,7 @@ def builtin_tools_for(user_id: str) -> list:
         search_memory,
         list_skills,
         db_list_projects,
+        db_list_tables,
         db_describe_schema,
         db_query_table,
     ]
