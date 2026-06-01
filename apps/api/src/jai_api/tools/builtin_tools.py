@@ -192,6 +192,62 @@ def builtin_tools_for(user_id: str) -> list:
             exact_count=exact_count,
         )
 
+    @tool
+    async def db_aggregate(
+        project_slug: str,
+        table: str,
+        sum_column: str | None = None,
+        date_column: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        filters: dict[str, str] | None = None,
+        group_by_month: bool = False,
+    ) -> dict[str, Any]:
+        """Count rows and optionally SUM a column, with filters. USE THIS for stats.
+
+        This is the RELIABLE way to get counts/totals — it computes the
+        aggregate in-process (Supabase disables server-side SUM by
+        default, so db_query_table with 'amount.sum()' will FAIL; use
+        this instead).
+
+        Args:
+          project_slug: project slug (e.g. "shoutout").
+          table: table name (e.g. "orders").
+          sum_column: numeric column to total (e.g. "amount",
+            "amount_cents"). Omit to only count rows.
+          date_column: timestamp column for the date window + monthly
+            grouping (e.g. "created_at").
+          since/until: ISO bounds on date_column, applied as
+            >= since AND < until. For "last month vs this month" pass the
+            full span (since=first-of-last-month, until=first-of-next-month)
+            with group_by_month=True to get both buckets in ONE call.
+          filters: extra conditions keyed by column, PostgREST syntax:
+            {"type": "eq.reload"}, {"status": "neq.cancelled"},
+            {"fortis_transaction_id": "not.is.null"} (real paid txns),
+            {"fortis_transaction_id": "is.null"} (free credits).
+          group_by_month: True → returns {by_month: {"2026-04": {count,sum},
+            "2026-05": {...}}, total: {...}}. False → single {count, sum}.
+
+        Example — paid ad deposits last month vs this month, excluding
+        free wallet credits:
+          db_aggregate("shoutout", "sponsor_wallet_transactions",
+            sum_column="amount_cents", date_column="created_at",
+            since="2026-04-01", until="2026-06-01",
+            filters={"type": "eq.reload", "fortis_transaction_id": "not.is.null"},
+            group_by_month=True)
+        """
+        return await supabase_inproc.aggregate(
+            user_id=user_id,
+            slug=project_slug,
+            table=table,
+            sum_column=sum_column,
+            date_column=date_column,
+            since=since,
+            until=until,
+            filters=filters,
+            group_by_month=group_by_month,
+        )
+
     return [
         add_note,
         add_task,
@@ -203,4 +259,5 @@ def builtin_tools_for(user_id: str) -> list:
         db_list_tables,
         db_describe_schema,
         db_query_table,
+        db_aggregate,
     ]

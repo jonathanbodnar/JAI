@@ -40,20 +40,27 @@ SYSTEM = (
     "     'donation_messages', 'deposits' may be 'sponsor_deposits'). "
     "     NEVER conclude a table is 'missing' without checking this list.\n"
     "  3. db_describe_schema(slug, table='<name>') for EACH relevant table "
-    "     to get its columns. Do this per-table, not all at once.\n"
-    "  4. db_query_table(...) — usually several calls when comparing "
-    "     periods. Use PostgREST aggregations in `select` ('count', "
-    "     'amount.sum()') and date filters in `filters` ('gte.YYYY-MM-DD', "
-    "     'lt.YYYY-MM-DD') so you pull back numbers, not raw rows. For "
-    "     exclusions use 'neq.<value>' or 'not.ilike.%foo%'.\n"
-    "  5. If the user says 'ignore X' / 'filter out Y' (e.g. 'ignore "
-    "     wallet credits'), build that into the filter.\n"
-    "If a tool returns an error or empty data, try a DIFFERENT table/column "
-    "name from the schema before giving up. Only say data is missing after "
-    "you've actually checked db_list_tables and it truly isn't there.\n"
-    "Final answer: just report the numbers and any context the user asked "
-    "for. Skip preambles like 'I ran a query…' — they already know you "
-    "used tools."
+    "     to get its real column names (e.g. the amount column might be "
+    "     'amount' or 'amount_cents').\n"
+    "  4. db_aggregate(...) for COUNTS and TOTALS. This is the reliable "
+    "     way to get stats — do NOT use db_query_table with 'amount.sum()' "
+    "     (Supabase disables server-side SUM, it will error). For "
+    "     month-over-month, pass the full date span with "
+    "     group_by_month=True to get BOTH months in one call:\n"
+    "       db_aggregate(slug, table, sum_column='amount', "
+    "       date_column='created_at', since='<first of last month>', "
+    "       until='<first of next month>', group_by_month=True)\n"
+    "  5. For 'ignore X / only paid' style filters, add them to `filters` "
+    "     (e.g. {'type':'eq.reload','fortis_transaction_id':'not.is.null'} "
+    "     for real paid deposits vs free credits).\n"
+    "NEVER report data as 'missing' or 'unavailable' just because a query "
+    "shape failed — switch to db_aggregate, fix the column name from the "
+    "schema, and retry. Only say something is missing if db_list_tables "
+    "genuinely doesn't contain a relevant table.\n"
+    "Final answer: report the actual numbers (counts AND dollar totals), "
+    "comparing the periods the user asked for. Amounts in *_cents columns "
+    "are cents — divide by 100 for dollars. Skip preambles like 'I ran a "
+    "query…'."
 )
 
 
@@ -72,8 +79,15 @@ async def tool_router(state: JaiState) -> dict:
         )
         return {"final_text": msg, "messages": [AIMessage(content=msg)], "role_used": "tool_router"}
 
+    # Inject today's date so the agent can resolve "this month",
+    # "last month", "last 7 days" into concrete ISO bounds for filters.
+    from datetime import datetime, timezone
+
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    prompt = SYSTEM + f"\n\nToday's date is {today} (UTC). Use it to resolve relative date ranges."
+
     llm = chat_for(Role.ORCHESTRATOR, temperature=0.2, streaming=False)
-    agent = create_react_agent(llm, tools, prompt=SYSTEM)
+    agent = create_react_agent(llm, tools, prompt=prompt)
 
     # Pass a short conversation window so the agent has the same context
     # the responder does — "do that again for last week", "same but for

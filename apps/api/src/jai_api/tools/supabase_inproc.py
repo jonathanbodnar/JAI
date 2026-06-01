@@ -311,3 +311,130 @@ async def query_table(
             if tail.isdigit():
                 out["count"] = int(tail)
     return out
+
+
+# Max rows we'll page through for a single aggregate. Guards against a
+# runaway full-table scan; these analytics queries are date-bounded and
+# rarely exceed a few thousand rows.
+_AGG_MAX_ROWS = 20000
+_AGG_PAGE = 1000
+
+
+async def aggregate(
+    user_id: str,
+    slug: str,
+    table: str,
+    sum_column: str | None = None,
+    date_column: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    filters: dict[str, str] | None = None,
+    group_by_month: bool = False,
+) -> dict:
+    """Count rows (and optionally sum a numeric column) with filters.
+
+    Computes the aggregate IN PYTHON by paging through matching rows.
+    This is deliberate: Supabase disables PostgREST aggregate functions
+    (amount.sum()) by default, so server-side sum() errors out. Fetching
+    + summing locally is 100% reliable for the date-bounded analytics
+    these tools serve.
+
+    Args:
+      table: table name.
+      sum_column: numeric column to sum (e.g. "amount", "amount_cents").
+        Omit to only count.
+      date_column: timestamp/date column for the date range + monthly
+        grouping (e.g. "created_at").
+      since / until: ISO bounds applied to date_column as >= since and
+        < until (e.g. since="2026-04-01", until="2026-06-01").
+      filters: extra single-condition PostgREST filters keyed by column,
+        e.g. {"type": "eq.reload", "fortis_transaction_id": "not.is.null"}.
+        For NULL checks use "is.null" / "not.is.null".
+      group_by_month: if True (and date_column set), returns per-month
+        buckets instead of a single total.
+
+    Returns:
+      group_by_month=False → {count, sum, rows_scanned}
+      group_by_month=True  → {by_month: {"2026-04": {count, sum}, ...}, total: {...}}
+    """
+    proj = await _project(user_id, slug)
+    if not proj:
+        return {"error": f"project '{slug}' not found or inactive"}
+
+    # Build the select list — only what we need to aggregate.
+    select_cols: list[str] = []
+    if date_column:
+        select_cols.append(date_column)
+    if sum_column:
+        select_cols.append(sum_column)
+    select = ",".join(dict.fromkeys(select_cols)) or "*"
+
+    # Assemble query params. Note: multiple conditions on the SAME column
+    # (date range needs >= and <) can't go in a dict, so we build the
+    # query string manually here.
+    from urllib.parse import quote
+
+    base_params: list[str] = [f"select={quote(select, safe=',*.')}"]
+    if date_column and since:
+        base_params.append(f"{date_column}=gte.{quote(str(since), safe='.:-')}")
+    if date_column and until:
+        base_params.append(f"{date_column}=lt.{quote(str(until), safe='.:-')}")
+    if filters:
+        for k, v in filters.items():
+            base_params.append(f"{k}={quote(str(v), safe='.,():*-')}")
+
+    headers = {"apikey": proj["key"], "Authorization": f"Bearer {proj['key']}"}
+
+    all_rows: list[dict] = []
+    offset = 0
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=5.0)) as c:
+            while offset < _AGG_MAX_ROWS:
+                params = base_params + [f"limit={_AGG_PAGE}", f"offset={offset}"]
+                url = f"{proj['url']}/rest/v1/{table}?{'&'.join(params)}"
+                r = await c.get(url, headers=headers)
+                if r.status_code >= 400:
+                    return {
+                        "error": f"HTTP {r.status_code}: {(r.text or '')[:400]}",
+                        "url": url.replace(proj["key"], "***"),
+                    }
+                page = r.json()
+                if not isinstance(page, list):
+                    return {"error": "unexpected non-list response", "sample": str(page)[:300]}
+                all_rows.extend(page)
+                if len(page) < _AGG_PAGE:
+                    break
+                offset += _AGG_PAGE
+    except Exception as e:
+        return {"error": f"request failed: {e}"}
+
+    def _num(v) -> float:
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _bucket(rows: list[dict]) -> dict:
+        b: dict[str, Any] = {"count": len(rows)}
+        if sum_column:
+            b["sum"] = round(sum(_num(row.get(sum_column)) for row in rows), 2)
+        return b
+
+    if group_by_month and date_column:
+        buckets: dict[str, list[dict]] = {}
+        for row in all_rows:
+            ts = str(row.get(date_column) or "")
+            key = ts[:7] if len(ts) >= 7 else "unknown"  # YYYY-MM
+            buckets.setdefault(key, []).append(row)
+        by_month = {k: _bucket(v) for k, v in sorted(buckets.items())}
+        return {
+            "table": table,
+            "by_month": by_month,
+            "total": _bucket(all_rows),
+            "rows_scanned": len(all_rows),
+        }
+
+    result = _bucket(all_rows)
+    result["table"] = table
+    result["rows_scanned"] = len(all_rows)
+    return result
