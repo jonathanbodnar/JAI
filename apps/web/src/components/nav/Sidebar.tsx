@@ -6,6 +6,7 @@ import {
   MessageSquareCode,
   ListTodo,
   StickyNote,
+  BookOpen,
   Network,
   Settings,
   LogOut,
@@ -19,6 +20,7 @@ const navItems = [
   { href: "/",        label: "Chat",    Icon: MessageSquareCode },
   { href: "/tasks",   label: "Tasks",   Icon: ListTodo },
   { href: "/notes",   label: "Notes",   Icon: StickyNote },
+  { href: "/journal", label: "Journal", Icon: BookOpen },
   { href: "/context", label: "Context", Icon: Network },
 ] as const;
 

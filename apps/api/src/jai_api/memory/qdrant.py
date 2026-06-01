@@ -288,5 +288,37 @@ class JaiQdrant:
             log.warning("qdrant.delete_by_id_failed", error=str(e))
             return False
 
+    async def delete_by_source(self, *, user_id: str, source: str) -> int:
+        """Delete every point tagged with an exact `source` for this user.
+
+        Used by the journal so re-syncing an edited entry replaces its
+        vectors instead of stacking stale copies (source = "journal:<id>").
+        """
+        if not source:
+            return 0
+        flt = Filter(
+            must=[
+                FieldCondition(key="user_id", match=MatchValue(value=user_id)),
+                FieldCondition(key="source", match=MatchValue(value=source)),
+            ]
+        )
+        try:
+            scrolled, _ = await self._client.scroll(
+                collection_name=self._collection,
+                scroll_filter=flt,
+                limit=10_000,
+                with_payload=False,
+                with_vectors=False,
+            )
+            count = len(scrolled)
+            await self._client.delete(
+                collection_name=self._collection,
+                points_selector=FilterSelector(filter=flt),
+            )
+            return count
+        except Exception as e:
+            log.warning("qdrant.delete_by_source_failed", error=str(e))
+            return 0
+
     async def close(self) -> None:
         await self._client.close()

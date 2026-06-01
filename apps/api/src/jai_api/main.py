@@ -20,6 +20,7 @@ from .routes import (
     context_ingest,
     data_sources,
     jobs,
+    journal,
     kpis,
     mcp_connections,
     notes,
@@ -76,6 +77,7 @@ app.include_router(chat.router, prefix="/chat", tags=["chat"])
 app.include_router(voice.router, prefix="/voice", tags=["voice"])
 app.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
 app.include_router(notes.router, prefix="/notes", tags=["notes"])
+app.include_router(journal.router, prefix="/journal", tags=["journal"])
 app.include_router(skills.router, prefix="/skills", tags=["skills"])
 app.include_router(mcp_connections.router, prefix="/mcp/connections", tags=["mcp"])
 app.include_router(jobs.router, prefix="/jobs", tags=["jobs"])

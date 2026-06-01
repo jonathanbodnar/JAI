@@ -1,13 +1,14 @@
 "use client";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { MessageSquareCode, ListTodo, StickyNote, Network, Settings } from "lucide-react";
+import { MessageSquareCode, ListTodo, StickyNote, BookOpen, Network, Settings } from "lucide-react";
 import { cn } from "@/lib/cn";
 
 const items = [
   { href: "/",        label: "Chat",    Icon: MessageSquareCode },
   { href: "/tasks",   label: "Tasks",   Icon: ListTodo },
   { href: "/notes",   label: "Notes",   Icon: StickyNote },
+  { href: "/journal", label: "Journal", Icon: BookOpen },
   { href: "/context", label: "Context", Icon: Network },
   { href: "/settings",label: "Settings", Icon: Settings },
 ] as const;
