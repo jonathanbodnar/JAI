@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
+
 import structlog
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.prebuilt import create_react_agent
 
 from ... import audit
@@ -13,6 +15,12 @@ from ...tools.mcp_loader import load_user_mcp_tools
 from ..state import JaiState
 
 log = structlog.get_logger()
+
+# ReAct loop budget. The Shoutout-style "this month vs last month across
+# 3 tables" question needs ~6 db_query_table calls + a describe_schema +
+# a list_projects. Each tool round-trip is 2 graph steps, so the default
+# 25 is tight. 60 leaves comfortable headroom without risking runaways.
+_RECURSION_LIMIT = 60
 
 
 SYSTEM = (
@@ -60,21 +68,66 @@ async def tool_router(state: JaiState) -> dict:
     llm = chat_for(Role.ORCHESTRATOR, temperature=0.2, streaming=False)
     agent = create_react_agent(llm, tools, prompt=SYSTEM)
 
+    # Pass a short conversation window so the agent has the same context
+    # the responder does — "do that again for last week", "same but for
+    # the other project" etc. need the prior turns to make sense.
+    window = [m for m in (state.get("messages") or [])[-8:]]
+    if not window or getattr(window[-1], "type", None) != "human":
+        window = window + [HumanMessage(content=text)]
+
     tool_calls_used: list[str] = []
+    tool_outputs: list[tuple[str, str]] = []  # (tool_name, content)
     error: str | None = None
+    result_messages: list = []
     try:
-        result = await agent.ainvoke({"messages": [HumanMessage(content=text)]})
-        last = result["messages"][-1]
-        final = last.content if isinstance(last.content, str) else str(last.content)
-        for m in result.get("messages", []):
+        result = await agent.ainvoke(
+            {"messages": window},
+            config={"recursion_limit": _RECURSION_LIMIT},
+        )
+        result_messages = result.get("messages", []) or []
+        for m in result_messages:
             for tc in getattr(m, "tool_calls", None) or []:
                 name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", None)
                 if name:
                     tool_calls_used.append(name)
+            # Capture ToolMessage outputs so we can synthesize a reply
+            # ourselves if the model ends on an empty assistant turn.
+            if getattr(m, "type", None) == "tool":
+                tname = getattr(m, "name", None) or "tool"
+                tcontent = m.content if isinstance(m.content, str) else str(m.content)
+                if tcontent:
+                    tool_outputs.append((tname, tcontent))
+        final = _last_ai_text(result_messages)
     except Exception as e:
         log.exception("tool_router.failed", error=str(e))
         final = f"Tool execution failed: {e}. Want me to try a different approach?"
         error = str(e)
+
+    # GUARD: Gemini Flash (and other tool-calling models) sometimes return
+    # a final assistant message with empty content after the last tool
+    # call — which surfaced to the user as "(no response)". If we have
+    # tool outputs but no text, synthesize a real answer from them.
+    if not final and tool_outputs:
+        log.warning(
+            "tool_router.empty_final_synthesizing",
+            tools=tool_calls_used,
+            n_outputs=len(tool_outputs),
+        )
+        final = await _synthesize_from_tools(text, tool_outputs)
+
+    if not final:
+        final = (
+            "I ran the tools but didn't get a usable result back. "
+            "Want me to try a slightly different angle?"
+        )
+
+    log.info(
+        "tool_router.done",
+        tools=tool_calls_used,
+        n_messages=len(result_messages),
+        final_chars=len(final),
+        had_error=bool(error),
+    )
 
     await audit.write(
         user_id=user_id,
@@ -91,3 +144,64 @@ async def tool_router(state: JaiState) -> dict:
         "messages": [AIMessage(content=final)],
         "role_used": "tool_router",
     }
+
+
+def _last_ai_text(messages: list) -> str:
+    """Return the last assistant message with non-empty string content.
+
+    create_react_agent's terminal message can be an empty AIMessage (the
+    model signalled "done" with no text). Walk backwards to find the last
+    AIMessage that actually carries content.
+    """
+    for m in reversed(messages or []):
+        if getattr(m, "type", None) != "ai":
+            continue
+        content = m.content
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+        # Some providers return content as a list of parts.
+        if isinstance(content, list):
+            parts = [p.get("text", "") if isinstance(p, dict) else str(p) for p in content]
+            joined = "".join(parts).strip()
+            if joined:
+                return joined
+    return ""
+
+
+async def _synthesize_from_tools(question: str, tool_outputs: list[tuple[str, str]]) -> str:
+    """Turn raw tool outputs into a plain-English answer.
+
+    Fallback for when the ReAct model collected data but didn't write a
+    final summary. Uses the RESPOND voice so the tone matches the rest of
+    the chat.
+    """
+    blocks: list[str] = []
+    for name, content in tool_outputs[-12:]:
+        snippet = content if len(content) <= 1500 else content[:1500] + "…"
+        blocks.append(f"[{name}]\n{snippet}")
+    data = "\n\n".join(blocks)
+    try:
+        llm = chat_for(Role.RESPOND, temperature=0.3, streaming=False)
+        res = await llm.ainvoke([
+            SystemMessage(content=(
+                "You are JAI. The tools below already ran and returned data. "
+                "Answer the user's question directly and concisely using ONLY "
+                "this data. Report concrete numbers. If a value is missing, "
+                "say so briefly. No preamble about running tools."
+            )),
+            HumanMessage(content=f"User asked: {question}\n\nTool results:\n{data}"),
+        ])
+        out = res.content if isinstance(res.content, str) else str(res.content)
+        if out and out.strip():
+            return out.strip()
+    except Exception as e:
+        log.warning("tool_router.synth_failed", error=str(e)[:200])
+    # Last resort: dump the most relevant raw output so the user at least
+    # sees the data instead of "(no response)".
+    try:
+        return "Here's what the tools returned:\n\n```\n" + json.dumps(
+            [{"tool": n, "result": c[:800]} for n, c in tool_outputs[-4:]],
+            indent=2,
+        ) + "\n```"
+    except Exception:
+        return tool_outputs[-1][1][:1500]
