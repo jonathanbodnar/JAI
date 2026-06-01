@@ -27,8 +27,8 @@ class Settings(BaseSettings):
     # Orchestrator + fast routing stays on Gemini Flash so routing is cheap
     # and snappy. The actual JAI voice (responses, reflection) lives on Kimi
     # K2.6 — it carries the long-form personality the user trained against.
-    jai_model_orchestrator: str = "google/gemini-2.0-flash-001"
-    jai_model_fast: str = "google/gemini-2.0-flash-001"
+    jai_model_orchestrator: str = "google/gemini-2.5-flash"
+    jai_model_fast: str = "google/gemini-2.5-flash"
     jai_model_respond: str = "moonshotai/kimi-k2.6"
     jai_model_reflection: str = "moonshotai/kimi-k2.6"
     jai_model_strategy: str = "deepseek/deepseek-v4-pro"
